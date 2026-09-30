@@ -1,0 +1,151 @@
+# Acción compuesta de GitHub: instala el CLI y publica una versión.
+#
+# Se apoya en el formato de salida plano —una línea por evento— para sacar los
+# `outputs` con un `grep`. Por eso ese formato existe: sin TTY el CLI escribe
+# `url https://…` y `ok Version 1.2.0 created`, que es lo que lee este YAML.
+#
+# No se usa `--json` en el paso de publicar a propósito: el registro de la
+# Action tiene que poder leerse a mano cuando algo va mal, y un objeto JSON al
+# final no cuenta que la subida iba por el 75 %.
+name: Publish to Fulgeon
+description: Create a version, upload the artifacts and publish it on Fulgeon.
+author: Fulgeon
+
+branding:
+  icon: upload-cloud
+  color: orange
+
+inputs:
+  token:
+    description: Fulgeon API key (flg_…). Store it as a repository secret.
+    required: true
+  app:
+    description: App id or slug, e.g. clipio.
+    required: true
+  version:
+    description: Version number, e.g. 1.2.0.
+    required: true
+  changelog:
+    description: >-
+      Release notes, at least 10 characters. Multi-line is fine. If the value
+      starts with @ it is treated as a path, e.g. @CHANGELOG.md.
+    required: true
+  files:
+    description: >-
+      Artifacts to upload: one glob or path per line. Example: dist/*.dmg
+    required: true
+  channel:
+    description: stable, beta or alpha.
+    required: false
+    default: stable
+  targets:
+    description: >-
+      Optional. Where each artifact runs, one per line as host[:arch], e.g.
+      macos:arm64. When empty, it is guessed from the file names.
+    required: false
+    default: ""
+  draft:
+    description: Upload everything but leave the version unpublished.
+    required: false
+    default: "false"
+  dry-run:
+    description: Print what would happen and change nothing.
+    required: false
+    default: "false"
+  api:
+    description: API root. Defaults to https://fulgeon.com.
+    required: false
+    default: ""
+  cli-version:
+    description: Version of @fulgeon/cli to install.
+    required: false
+    default: latest
+
+outputs:
+  url:
+    description: Public URL of the published app.
+    value: ${{ steps.publicar.outputs.url }}
+  version-id:
+    description: Id of the version that was created.
+    value: ${{ steps.publicar.outputs.version-id }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install the Fulgeon CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+        node --version
+        npm install --global --no-fund --no-audit "@fulgeon/cli@${{ inputs.cli-version }}"
+        fulgeon --version
+
+    - name: Publish
+      id: publicar
+      shell: bash
+      env:
+        # La clave NUNCA va en la línea de órdenes: los argumentos son visibles
+        # para cualquier proceso de la máquina y acaban en trazas de depuración.
+        FULGEON_TOKEN: ${{ inputs.token }}
+        FULGEON_API: ${{ inputs.api }}
+        ENTRADA_FILES: ${{ inputs.files }}
+        ENTRADA_TARGETS: ${{ inputs.targets }}
+        ENTRADA_CHANGELOG: ${{ inputs.changelog }}
+      run: |
+        set -euo pipefail
+        [ -n "${FULGEON_API:-}" ] || unset FULGEON_API
+
+        argumentos=(publish
+          --app "${{ inputs.app }}"
+          --version "${{ inputs.version }}"
+          --channel "${{ inputs.channel }}")
+
+        # Las notas van por fichero: así una release con comillas, acentos o
+        # varias líneas no depende de cómo cite el shell.
+        if [[ "$ENTRADA_CHANGELOG" == @* ]]; then
+          argumentos+=(--changelog "$ENTRADA_CHANGELOG")
+        else
+          printf '%s\n' "$ENTRADA_CHANGELOG" > "${RUNNER_TEMP:-/tmp}/fulgeon-changelog.md"
+          argumentos+=(--changelog "@${RUNNER_TEMP:-/tmp}/fulgeon-changelog.md")
+        fi
+
+        # Una ruta por línea, y nada de partir por espacios: hay carpetas con
+        # espacios en el nombre y perder un artefacto por eso sería absurdo.
+        # El `sed` quita márgenes y el \r que deja un YAML editado en Windows.
+        recortar() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+
+        while IFS= read -r linea; do
+          patron="$(recortar "$linea")"
+          [ -n "$patron" ] || continue
+          argumentos+=(--file "$patron")
+        done <<< "$ENTRADA_FILES"
+
+        while IFS= read -r linea; do
+          destino="$(recortar "$linea")"
+          [ -n "$destino" ] || continue
+          argumentos+=(--target "$destino")
+        done <<< "$ENTRADA_TARGETS"
+
+        # `if` y no `[ … ] && …`: con `set -e`, una lista AND que acaba en falso
+        # es una forma conocida de que un paso muera sin decir por qué.
+        if [ "${{ inputs.draft }}" = "true" ]; then argumentos+=(--draft); fi
+        if [ "${{ inputs.dry-run }}" = "true" ]; then argumentos+=(--dry-run); fi
+
+        registro="${RUNNER_TEMP:-/tmp}/fulgeon-publish.log"
+        # pipefail ya está puesto: si `fulgeon` falla, el paso falla, aunque
+        # `tee` termine bien.
+        fulgeon "${argumentos[@]}" | tee "$registro"
+
+        url="$(grep -m1 '^url ' "$registro" | cut -d' ' -f2- || true)"
+        vid="$(grep -m1 '^version_id ' "$registro" | cut -d' ' -f2- || true)"
+        {
+          echo "url=$url"
+          echo "version-id=$vid"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ -n "$url" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          echo "### Published on Fulgeon" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "[$url]($url) — version ${{ inputs.version }} (${{ inputs.channel }})" \
+            >> "$GITHUB_STEP_SUMMARY"
+        fi
